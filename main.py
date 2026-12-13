@@ -598,6 +598,46 @@ class AgendaStatusIn(BaseModel):
     status: Literal["waiting", "active", "done"]
 
 
+# ---------------------------------------------------------------- 뮤즈 우회 경로
+#
+# muse.ai 커넥터 샌드박스는 비밀값을 환경변수로 받지 못하고, 요청마다
+# X-API-Key에 Meta 대리 토큰을 붙인다. 그래서 키를 헤더가 아니라 경로에만
+# 실을 수 있게 /m/{MUSE_CAPABILITY_TOKEN}/api/chat/... 접두사를 연다.
+# 접두사가 맞으면 경로에서 /m/{토큰}을 떼고 X-API-Key를 RELAY_SHARED_KEY로
+# 채워, 아래의 기존 인증·라우트·레이트리밋을 그대로 타게 한다.
+# MUSE_CAPABILITY_TOKEN이 비어 있으면 이 경로 자체가 열리지 않는다.
+# 토큰이 틀려도 경로만 되돌리고 키를 채우지 않으므로 기존 인증이 401로 막는다.
+
+MUSE_PATH_PREFIX = "/m/"
+
+
+class MuseCapabilityPrefix:
+    """뮤즈용 경로 접두사 인증(ASGI 미들웨어)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            path = scope.get("path", "")
+            token = env("MUSE_CAPABILITY_TOKEN")
+            shared = env("RELAY_SHARED_KEY")
+            if token and shared and path.startswith(MUSE_PATH_PREFIX):
+                rest = path[len(MUSE_PATH_PREFIX):]
+                candidate, _, tail = rest.partition("/")
+                tail = "/" + tail
+                if tail == "/api/chat" or tail.startswith("/api/chat/"):
+                    scope = dict(scope)
+                    scope["path"] = tail
+                    scope["raw_path"] = tail.encode()
+                    headers = [(k, v) for k, v in scope.get("headers", [])
+                               if k.lower() != b"x-api-key"]
+                    if hmac.compare_digest(candidate, token):
+                        headers.append((b"x-api-key", shared.encode()))
+                    scope["headers"] = headers
+        await self.app(scope, receive, send)
+
+
 # ---------------------------------------------------------------- 앱
 
 app = FastAPI(title="AI 비서실 릴레이")
@@ -609,6 +649,9 @@ app.add_middleware(
     allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Authorization", "Content-Type", "X-API-Key"],
 )
+
+# 뮤즈(muse.ai) 우회 경로: 키가 URL 경로에 실려 와도 정상 헤더 요청으로 바꿔준다.
+app.add_middleware(MuseCapabilityPrefix)
 
 
 def new_item(**kwargs) -> dict:

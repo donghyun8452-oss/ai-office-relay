@@ -4,10 +4,13 @@ services:
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    # 시크릿 파일(/etc/secrets/relay.env)을 먼저 읽는다. 파일이 없으면 부팅 실패(약한 키로 뜨는 일 방지).
+    startCommand: 'set -e; set -a; . /etc/secrets/relay.env; set +a; exec uvicorn main:app --host 0.0.0.0 --port $PORT'
     healthCheckPath: /healthz
     envVars:
       - key: RELAY_SHARED_KEY
+        sync: false
+      - key: MUSE_CAPABILITY_TOKEN
         sync: false
       - key: GOOGLE_CLIENT_ID
         sync: false
