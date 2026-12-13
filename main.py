@@ -609,6 +609,15 @@ class AgendaStatusIn(BaseModel):
 
 MUSE_PATH_PREFIX = "/m/"
 
+# 뮤즈 경로로 열리는 JSON 엔드포인트는 source=muse만 허용한다.
+# (우회 주소가 새더라도 다른 비서 몫을 가로채거나 다른 이름으로 말하지 못하게)
+MUSE_SCOPED_POSTS = {
+    "/api/chat/claim",
+    "/api/chat/reply",
+    "/api/chat/agent-message",
+    "/api/chat/conclusion",
+}
+
 
 def muse_capability_token() -> str:
     """뮤즈 우회 경로 토큰.
@@ -627,11 +636,65 @@ def muse_capability_token() -> str:
                     hashlib.sha256).hexdigest()[:40]
 
 
+class _ReplayBody:
+    """미들웨어가 읽어 둔 본문을 앱에 다시 넘긴다."""
+
+    def __init__(self, body: bytes):
+        self.body = body
+        self.done = False
+
+    async def __call__(self):
+        if not self.done:
+            self.done = True
+            return {"type": "http.request", "body": self.body, "more_body": False}
+        return {"type": "http.disconnect"}
+
+
 class MuseCapabilityPrefix:
     """뮤즈용 경로 접두사 인증(ASGI 미들웨어)."""
 
     def __init__(self, app):
         self.app = app
+
+    @staticmethod
+    async def _read_body(receive, limit: int = 256 * 1024):
+        chunks = []
+        total = 0
+        while True:
+            message = await receive()
+            if message.get("type") != "http.request":
+                return None
+            chunk = message.get("body", b"")
+            total += len(chunk)
+            if total > limit:
+                return None
+            chunks.append(chunk)
+            if not message.get("more_body", False):
+                return b"".join(chunks)
+
+    @staticmethod
+    def _force_muse_source(body: bytes):
+        try:
+            data = json.loads(body or b"{}")
+        except (ValueError, UnicodeDecodeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        if str(data.get("source", "muse")) != "muse":
+            return None
+        data["source"] = "muse"
+        return json.dumps(data, ensure_ascii=False).encode()
+
+    @staticmethod
+    async def _send_json(send, status: int, detail: str):
+        payload = json.dumps({"detail": detail}, ensure_ascii=False).encode()
+        await send({
+            "type": "http.response.start",
+            "status": status,
+            "headers": [(b"content-type", b"application/json; charset=utf-8"),
+                        (b"content-length", str(len(payload)).encode())],
+        })
+        await send({"type": "http.response.body", "body": payload})
 
     async def __call__(self, scope, receive, send):
         if scope.get("type") == "http":
@@ -643,14 +706,37 @@ class MuseCapabilityPrefix:
                 candidate, _, tail = rest.partition("/")
                 tail = "/" + tail
                 if tail == "/api/chat" or tail.startswith("/api/chat/"):
+                    matched = hmac.compare_digest(candidate, token)
                     scope = dict(scope)
                     scope["path"] = tail
                     scope["raw_path"] = tail.encode()
                     headers = [(k, v) for k, v in scope.get("headers", [])
                                if k.lower() != b"x-api-key"]
-                    if hmac.compare_digest(candidate, token):
+                    if matched:
                         headers.append((b"x-api-key", shared.encode()))
                     scope["headers"] = headers
+                    query = scope.get("query_string", b"").decode("latin-1")
+                    wants_muse = tail.endswith("/signal") or tail.endswith("/pending")
+                    if matched and wants_muse:
+                        parts = [q for q in query.split("&")
+                                 if q and not q.startswith("source=")]
+                        parts.append("source=muse")
+                        scope["query_string"] = "&".join(parts).encode()
+                    if matched and tail in MUSE_SCOPED_POSTS:
+                        body = await self._read_body(receive)
+                        if body is None:
+                            await self._send_json(send, 413, "본문이 너무 큽니다")
+                            return
+                        patched = self._force_muse_source(body)
+                        if patched is None:
+                            await self._send_json(send, 403,
+                                                  "이 주소로는 source=muse만 보낼 수 있습니다")
+                            return
+                        new_headers = [(k, v) for k, v in scope["headers"]
+                                       if k.lower() != b"content-length"]
+                        new_headers.append((b"content-length", str(len(patched)).encode()))
+                        scope["headers"] = new_headers
+                        receive = _ReplayBody(patched)
         await self.app(scope, receive, send)
 
 
