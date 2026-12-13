@@ -602,13 +602,29 @@ class AgendaStatusIn(BaseModel):
 #
 # muse.ai 커넥터 샌드박스는 비밀값을 환경변수로 받지 못하고, 요청마다
 # X-API-Key에 Meta 대리 토큰을 붙인다. 그래서 키를 헤더가 아니라 경로에만
-# 실을 수 있게 /m/{MUSE_CAPABILITY_TOKEN}/api/chat/... 접두사를 연다.
+# 실을 수 있게 /m/{토큰}/api/chat/... 접두사를 연다.
 # 접두사가 맞으면 경로에서 /m/{토큰}을 떼고 X-API-Key를 RELAY_SHARED_KEY로
 # 채워, 아래의 기존 인증·라우트·레이트리밋을 그대로 타게 한다.
-# MUSE_CAPABILITY_TOKEN이 비어 있으면 이 경로 자체가 열리지 않는다.
 # 토큰이 틀려도 경로만 되돌리고 키를 채우지 않으므로 기존 인증이 401로 막는다.
 
 MUSE_PATH_PREFIX = "/m/"
+
+
+def muse_capability_token() -> str:
+    """뮤즈 우회 경로 토큰.
+
+    MUSE_CAPABILITY_TOKEN 환경변수가 있으면 그 값을 쓰고, 없으면
+    RELAY_SHARED_KEY에서 HMAC으로 유도한 값을 쓴다(배포 환경에 별도
+    비밀값을 넣지 않아도 되게). 키가 없으면 빈 문자열 → 경로가 열리지 않는다.
+    """
+    explicit = env("MUSE_CAPABILITY_TOKEN")
+    if explicit:
+        return explicit
+    key = env("RELAY_SHARED_KEY")
+    if not key:
+        return ""
+    return hmac.new(key.encode(), b"ai-office-muse-capability-v1",
+                    hashlib.sha256).hexdigest()[:40]
 
 
 class MuseCapabilityPrefix:
@@ -620,7 +636,7 @@ class MuseCapabilityPrefix:
     async def __call__(self, scope, receive, send):
         if scope.get("type") == "http":
             path = scope.get("path", "")
-            token = env("MUSE_CAPABILITY_TOKEN")
+            token = muse_capability_token()
             shared = env("RELAY_SHARED_KEY")
             if token and shared and path.startswith(MUSE_PATH_PREFIX):
                 rest = path[len(MUSE_PATH_PREFIX):]
